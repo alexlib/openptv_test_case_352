@@ -1,1 +1,16 @@
 uv.lock
+
+# openptv2 run outputs (mirrors openptv2's own .gitignore)
+**/run.zarr/
+**/run.zarr/**
+.preview/
+run_log.jsonl
+
+# benchmark sweep farms (regenerable, see benchmark/results/variants.jsonl)
+benchmark/runs/
+__pycache__/
+# generated plots/stores (regenerable via benchmark/make_* scripts)
+benchmark/trajectories_3d.html
+benchmark/track99.html
+benchmark/pred_mm.zarr/
+benchmark/gt_r2_dashed.zarr/
