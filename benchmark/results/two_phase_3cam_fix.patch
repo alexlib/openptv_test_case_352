@@ -1,0 +1,29 @@
+diff --git a/src/openptv2/plugins/two_phase_tracking.py b/src/openptv2/plugins/two_phase_tracking.py
+index 8559e197..d27d49fe 100644
+--- a/src/openptv2/plugins/two_phase_tracking.py
++++ b/src/openptv2/plugins/two_phase_tracking.py
+@@ -2184,9 +2184,13 @@ def track_store(
+     vfc_affine = bool(track_cfg.get("vfc_affine", False))
+     vfc_affine_min_neighbors = int(track_cfg.get("vfc_affine_min_neighbors", 6))
+ 
+-    # Infer num_cams from correspondences shape: (N, 3+C) where C = num_cams
++    # Infer num_cams: the calibrations list is authoritative when present --
++    # the correspondences array is padded to 4 camera columns even for
++    # 3-camera runs (cam_ids width is a store-format choice, not the rig
++    # size), so shape[1] - 3 overcounts whenever num_cams < 4.
++    _cals_in = list(cals or [])
+     corr_shape = store.root[f"correspondences/frame_{frames[0]:06d}"].shape
+-    num_cams = corr_shape[1] - 3
++    num_cams = len(_cals_in) if _cals_in else corr_shape[1] - 3
+ 
+     # Point-quality rules need the camera models; without them they are off.
+     want_q = q_weight > 0 or q_seed is not None or q_young > 0
+@@ -2226,7 +2230,7 @@ def track_store(
+         # Bug 2 fix: the seen-mask is authoritative; NaN no longer marks
+         # "missing" (any nan_to_num would silently un-mark it). Single
+         # definition: run_store.seen_mask -- do not re-derive per reader.
+-        seen = seen_mask(cam_ids)
++        seen = seen_mask(cam_ids[:, :num_cams])
+         frame_seen.append(seen)
+         if want_q:
+             rcm_list.append(rcm_from_arrays(pos_3d, cam_ids, rows, cals, cpar))

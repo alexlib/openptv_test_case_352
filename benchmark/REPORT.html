@@ -1,0 +1,875 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>OpenPTV2 on Synthetic Case 352 — Full Benchmark Report</title>
+<style>
+body{font-family:-apple-system,'Segoe UI',Helvetica,Arial,sans-serif;max-width:1000px;margin:40px auto;padding:0 24px;line-height:1.55;color:#1a1a1a}
+h1,h2,h3{line-height:1.25} table{border-collapse:collapse;margin:16px 0;font-size:0.92em}
+th,td{border:1px solid #bbb;padding:5px 9px;text-align:left} th{background:#eef2f7}
+img{max-width:100%} code{background:#f2f2f2;padding:1px 4px;border-radius:3px;font-size:0.92em}
+pre{background:#f2f2f2;padding:12px;border-radius:6px;overflow-x:auto} code{background:none}
+</style></head><body>
+<h1 id="openptv2-on-synthetic-case-352-full-benchmark-report">OpenPTV2 on Synthetic Case 352 — Full Benchmark Report</h1>
+<p><strong>Dataset:</strong> PIV-3D synthetic case 352 (three cameras, 256×256 px, 145 frames)
+<strong>Software:</strong> openptv2 0.6.2.dev72 (editable sibling checkout <code>../openptv2</code>), Python 3.13, macOS arm64
+<strong>Date:</strong> 2026-12-08
+<strong>Companion document:</strong> <code>MANUSCRIPT_DRAFT.md</code> (paper draft distilled from this report)</p>
+<hr />
+<h2 id="executive-summary">Executive summary</h2>
+<p>The case-352 dataset was migrated from its legacy OpenPTV <code>.par</code> layout to the
+openptv2 YAML layout, its calibration was independently verified against the
+known 27-point calibration cube, and the full detection → correspondence →
+tracking pipeline was swept over 29 configurations and scored against the
+historical reference reconstruction (<code>ptc/*.dat</code>) and a re-triangulated
+version of it. The final configuration (<code>parameters_Run1.yaml</code> + <code>res/run.zarr</code>)
+achieves, against the re-triangulated reference: <strong>precision 0.890, recall
+0.971, F1 0.929</strong> for 3D points; <strong>link recall 0.941, link precision 0.852</strong>;
+median position error <strong>3.1 µm</strong> (RMS 0.031 mm). Three second-round
+(STB-style) variants were implemented and measured; none improves F1, so the
+tuned round-1 configuration is retained as final. Two openptv2 defects were
+found and characterised (a three-camera crash in the <code>two_phase</code> tracker,
+with a patch supplied; a metres/mm unit inconsistency in the run store).</p>
+<p>Headline results (final configuration):</p>
+<table>
+<thead>
+<tr>
+<th>metric (vs R2 reference)</th>
+<th>value</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>particles / camera / frame (detected)</td>
+<td>292 / 267 / 290</td>
+</tr>
+<tr>
+<td>3D points / frame</td>
+<td>230</td>
+</tr>
+<tr>
+<td>point precision / recall / F1</td>
+<td>0.890 / 0.971 / 0.929</td>
+</tr>
+<tr>
+<td>TP position error: median / p90 / p99 / RMS</td>
+<td>3.1 / 13.6 / 140 µm / 0.031 mm</td>
+</tr>
+<tr>
+<td>per-axis RMS error (x / y / z)</td>
+<td>10.7 / 7.6 / 27.8 µm</td>
+</tr>
+<tr>
+<td>link recall / precision</td>
+<td>0.941 / 0.852</td>
+</tr>
+<tr>
+<td>trajectories</td>
+<td>1118</td>
+</tr>
+<tr>
+<td>batch wall time (145 frames)</td>
+<td>≈12 s</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="1-dataset-and-provenance">1. Dataset and provenance</h2>
+<p>Case 352 of the Synthetic PIV (PIV-3D) project: simulator-rendered particle
+images from three cameras, with a known 3×3×3 calibration cube and a
+reference reconstruction produced by the original 3D-PTV software
+(copyright: the Synthetic PIV project authors; see root <code>README.md</code>).</p>
+<table>
+<thead>
+<tr>
+<th>item</th>
+<th>content</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>frames</td>
+<td><code>img/cam{1,2,3}.10000</code>–<code>.10144</code> (145 × 3), 256×256 uint8 TIFF (extensionless)</td>
+</tr>
+<tr>
+<td>raw source</td>
+<td><code>img352/im*.raw</code>: <code>im0000–0144</code> = cam1, <code>im1000–1144</code> = cam2, <code>im2000–2144</code> = cam3 frames; <code>im0999/1999/2999</code> = calibration images (pixel-verified identical to the TIFFs)</td>
+</tr>
+<tr>
+<td>calibration cube</td>
+<td>27 points at x,y,z ∈ {−8, 0, +8} mm (<code>cal/target_file.txt</code>, generator <code>notebooks/cal352.m</code>)</td>
+</tr>
+<tr>
+<td>calibration images</td>
+<td><code>cal/cam{1,2,3}.tif</code> + <code>.ori</code> + <code>.addpar</code></td>
+</tr>
+<tr>
+<td>reference</td>
+<td><code>ptc/ptc000–144.dat</code>: per particle ID, 3D [cm], 2D per camera [px], peak intensity; 185–247 particles/frame (mean 220)</td>
+</tr>
+</tbody>
+</table>
+<p>Reference particle extents: x ∈ [−13.2, 13.6], y ∈ [−12.6, 12.3],
+z ∈ [−10.0, 10.2] mm. Median step 0.31 mm/frame (p99 ≈ 0.94 mm/frame,
+p99 acceleration ≈ 0.55 mm/frame²). Every reference particle has a 2D
+measurement in all three cameras; IDs are renumbered per frame (not
+persistent), so reference trajectories were linked by mutual nearest
+neighbour (tolerance 1.0 mm).</p>
+<h3 id="11-two-references-r1-and-r2-calibration-bias-in-the-gt">1.1 Two references: R1 and R2 (calibration bias in the GT)</h3>
+<p>The reference 2D coordinates are <em>measurements</em> (they match detected
+centroids to a median 0.02 px). Re-triangulating them shows the reference
+3D positions are consistent with the <code>cal_with_central_points/*.ori</code>
+calibration (median discrepancy 0.007 mm) but offset from the
+plate-calibrated frame by a near-rigid translation
+<strong>Δ = (0, 0, −0.434 mm)</strong> (per-axis std ≤ 0.003 mm). The historical
+reference therefore carries its own calibration's bias, which would
+dominate any accuracy metric computed against it directly.</p>
+<p>All scoring therefore uses two references:</p>
+<ul>
+<li><strong>R1</strong> — <code>ptc</code> positions as given (historical frame).</li>
+<li><strong>R2</strong> — the same 2D measurements re-triangulated with the plate
+  calibration (<code>cal/*.ori</code>); rows whose 2D measurements are internally
+  inconsistent (reprojection RMS &gt; 1 px under the plate calibration,
+  11.9 % of rows — correspondence errors in the original analysis) are
+  excluded. 28 114 of 31 894 reference particles remain.</li>
+</ul>
+<hr />
+<h2 id="2-migration-to-the-openptv2-layout">2. Migration to the openptv2 layout</h2>
+<p>Legacy <code>.par</code> sets (<code>parameters/</code>, <code>parametersRun1/</code>) were converted with
+openptv2's own <code>ParameterManager.from_directory → to_yaml</code>, producing
+<code>parameters.yaml</code> (from <code>parameters/</code>) and <code>parameters_Run1.yaml</code> (from
+<code>parametersRun1/</code>, the set behind the 2018 results in <code>res/</code>). Both legacy
+sets were completed with <code>man_ori.dat</code> and <code>multi_planes.par</code> (0 planes) so
+that they convert cleanly, including <code>man_ori_coordinates</code>.</p>
+<p>Modernisations relative to a raw conversion (matching openptv2's bundled
+reference datasets): sequence bases <code>img/camN.</code> → <code>img/camN.%d</code>;
+<code>ptv.img_name</code> cal-images → first-frame images; <code>cal_ori.fixp_name</code> →
+<code>cal/target_file.txt</code> (copy of root <code>cal352.txt</code>, kept for the legacy sets);
+explicit <code>pft_version.Existing_Target</code> (converter emits <code>{}</code>); added
+<code>unsharp_mask</code> (off) and <code>multi_planes</code> (0) sections; <code>output.store =
+res/run.zarr</code> (auto-added by the converter); <code>track.tracker = trackcorr</code>
+(see §6.3).</p>
+<p>Removed junk (tracked in git, recoverable): <code>img/cam{1,2,3}.123456789_targets</code>
+and <code>…101400000_targets</code> (bogus frame numbers poisoning glob-sorted target
+lists), stray 512×512 <code>img/Cam1.101000.tif</code>, and byte-identical duplicates
+<code>cal/cam{1,2,3} copy.tif</code>. Backups (<code>*.bck</code>), the alternate calibration
+directory, and <code>cal352 copy.txt</code> (a different 24-point numbering, despite
+the name) were retained.</p>
+<hr />
+<h2 id="3-calibration-study">3. Calibration study</h2>
+<h3 id="31-candidate-camera-sets-vs-the-known-cube">3.1 Candidate camera sets vs the known cube</h3>
+<p>Plate reprojection RMS (legacy plate detections, unique assignment) and
+triangulation error vs nominal cube positions:</p>
+<table>
+<thead>
+<tr>
+<th>candidate</th>
+<th>cam1 [px]</th>
+<th>cam2 [px]</th>
+<th>cam3 [px]</th>
+<th>triangulation RMS [mm]</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>cal/*.ori</code></td>
+<td>0.034</td>
+<td>0.136</td>
+<td>0.030</td>
+<td><strong>0.006</strong></td>
+</tr>
+<tr>
+<td><code>cal_with_central_points/*.ori</code></td>
+<td>1.683</td>
+<td>0.185</td>
+<td>1.667</td>
+<td>0.435</td>
+</tr>
+<tr>
+<td><code>cal/*.ori.bck</code></td>
+<td>identical to <code>cal/</code> within 0.001 px</td>
+<td></td>
+<td></td>
+<td>0.006</td>
+</tr>
+</tbody>
+</table>
+<p><img alt="Calibration plate residuals" src="figures/fig1_calibration.png" /></p>
+<p>GT reprojection (median, px): <code>cal/</code> → 1.65 / 0.15 / 1.69 per camera;
+central → 0.074 / 0.063 / 0.074. The two camera sets are each self-consistent
+with a different dataset (plate detections vs GT 3D); §1.1/§3.2 show the
+plate set is the one tied to known physical coordinates.</p>
+<h3 id="32-refits-cross-validation-refractive-model">3.2 Refits, cross-validation, refractive model</h3>
+<p>Refitting each camera with <code>full_calibration</code> over all flag combinations
+(none; cc; cc+xh+yh; +k1; +k1,k2,k3,p1,p2,interf) improves in-sample RMS by
+at most 0.006 px (0.034→0.028, 0.136→0.131, 0.030→0.027 px) with fitted
+cc = 20.0000 mm and principal point (0,0) in all cases; leave-one-out CV
+RMS (0.031 / 0.148 / 0.031 px) equals the in-sample RMS. <strong>The existing
+<code>cal/*.ori</code> are already at the detection noise floor</strong> and were adopted
+unchanged. Cam2's residual (0.14 px) is set by the three axial cube points
+projecting onto each other in the frontal view (25 of 27 points detected;
+missing IDs 5 and 14).</p>
+<p>Refractive model (plate RMS, cams 1/2/3): water 1/1.33/1.33 with
+zero-thickness interface = 0.034/0.132/0.030 px (adopted; legacy values);
+all-air = 4.26/1.53/4.22 px; water layer d = 10 mm = 3.55/1.26/3.52 px;
+d = 20 mm = 3.26/1.60/3.00 px. The simulator rendered a single refractive
+interface; <code>mmp_d = 0</code> is correct.</p>
+<h3 id="33-automatic-calibration">3.3 Automatic calibration</h3>
+<p><code>openptv2.autocalibration.calibrate_dataset</code> (seeded from the existing
+<code>.ori</code>, fresh detections) reproduces cam1 (RMS 0.0086 px) and cam3
+(0.0100 px) with the full distortion flag set, converging to essentially
+the <code>cal/</code> parameters — an independent confirmation. It fails on cam2
+(RMS 2.42 px): the particle detector merges the axial overlapping dots.
+<strong>OpenPTV2 issue:</strong> plate detection for overlapping frontal dots.</p>
+<hr />
+<h2 id="4-final-pipeline-configuration">4. Final pipeline configuration</h2>
+<p><code>parameters_Run1.yaml</code> at the repository root (YAML is the source of truth;
+legacy <code>.par</code> sets retained as record). Values differing from the legacy
+conversion are marked ★.</p>
+<table>
+<thead>
+<tr>
+<th>section</th>
+<th>parameter</th>
+<th>value</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>ptv</td>
+<td>num_cams / imx×imy / pix</td>
+<td>3 / 256×256 / 0.01 mm</td>
+</tr>
+<tr>
+<td>ptv</td>
+<td>mmp n1/n2/n3/d</td>
+<td>1.0 / 1.33 / 1.33 / 0.0</td>
+</tr>
+<tr>
+<td>ptv</td>
+<td>hp_flag / tiff_flag / splitter</td>
+<td>false / true / false</td>
+</tr>
+<tr>
+<td>criteria</td>
+<td>volume X / Z</td>
+<td>±10 mm / ±10 mm (soft — see §5.2)</td>
+</tr>
+<tr>
+<td>criteria</td>
+<td>cn, cnx, cny / corrmin</td>
+<td>0.1 / 33</td>
+</tr>
+<tr>
+<td>criteria</td>
+<td>eps0</td>
+<td><strong>0.005</strong> ★ (legacy 0.02)</td>
+</tr>
+<tr>
+<td>targ_rec</td>
+<td>gvthres</td>
+<td><strong>[3, 3, 3, −999]</strong> ★ (legacy 10; 4th = no 4th camera)</td>
+</tr>
+<tr>
+<td>targ_rec</td>
+<td>disco / nnmin–nnmax / nx,ny / sumg_min / cr_sz</td>
+<td>50 / 3–100 / 2–20 / 100 / 8</td>
+</tr>
+<tr>
+<td>detect_plate</td>
+<td>gvth (×4) / sum_grey / size_cross</td>
+<td>12 / 15 / 2</td>
+</tr>
+<tr>
+<td>track</td>
+<td>tracker</td>
+<td><strong>trackcorr</strong> ★ (see §6.3)</td>
+</tr>
+<tr>
+<td>track</td>
+<td>dvx,dvy,dvz bounds</td>
+<td>±1.8 mm/frame</td>
+</tr>
+<tr>
+<td>track</td>
+<td>angle / dacc / flagNewParticles</td>
+<td>100° / 0.4 / true</td>
+</tr>
+<tr>
+<td>sequence</td>
+<td>frames</td>
+<td>10000–10144 (145)</td>
+</tr>
+<tr>
+<td>output</td>
+<td>store</td>
+<td><code>res/run.zarr</code></td>
+</tr>
+</tbody>
+</table>
+<p>Run: <code>openptv2-batch parameters_Run1.yaml 10000 10144</code> (≈12 s), or
+<code>openptv preview parameters_Run1.yaml --frames 5</code> for a staged preview.</p>
+<hr />
+<h2 id="5-parameter-sweeps">5. Parameter sweeps</h2>
+<p>29 full-sequence variants (145 frames each) plus a detection-only sweep;
+full table in Appendix A (<code>benchmark/results/variants.jsonl</code>).</p>
+<p><img alt="Variant sweep" src="figures/fig2_variants.png" /></p>
+<h3 id="51-detection-vs-reference-2d-20-frames">5.1 Detection (vs reference 2D, 20 frames)</h3>
+<p>Legacy settings: P = 0.805, R = 0.957, F1 = 0.874, median centroid error
+0.019 px. Grey threshold 5–25, <code>sumg_min</code> 50–200 and <code>cr_sz</code> 2–8 change F1
+by ≤0.006; <code>disco</code> 50→200 is harmful (F1 0.761). Apparent false positives
+(≈55/camera/frame) are dominated by real particles absent from the
+reference (§7), so detection precision against R1/R2 is a lower bound.</p>
+<h3 id="52-correspondence">5.2 Correspondence</h3>
+<ul>
+<li><strong>eps0 is the dominant knob:</strong> 0.1 → 0.02 → 0.005 gives F1 0.886 → 0.916
+  → 0.923 (at legacy detection); 0.002 over-tightens (recall 0.957).</li>
+<li><strong>Detection threshold</strong> 10 → 3 (at eps0 = 0.005): recall 0.961 → 0.971.</li>
+<li><strong>Volume bounds have no measurable effect</strong> (±10 mm legacy vs ±14/±11 mm
+  expanded: ΔF1 ≤ 0.001) although 13 % of reference particles lie outside
+  the legacy box in x. In openptv2 the criteria volume does not hard-clip
+  acceptance as the legacy semantics suggest. <strong>OpenPTV2 issue (documentation/semantics).</strong></li>
+<li><code>cn/cnx/cny</code> 0.1 → 0.02: no effect (ΔF1 ≤ 0.001).</li>
+<li>Triangulation <code>lsq</code> vs <code>weighted</code>, and merged-blob re-estimation
+  (<code>shared_pass</code>): median TP error 3.8 → 3.1 µm, F1 unchanged.</li>
+</ul>
+<h3 id="53-tracking">5.3 Tracking</h3>
+<table>
+<thead>
+<tr>
+<th>tracker</th>
+<th>link recall</th>
+<th>link precision</th>
+<th>notes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>trackcorr</strong> (adopted)</td>
+<td><strong>0.941</strong></td>
+<td>0.852</td>
+<td>legacy-faithful 2D-search tracker</td>
+</tr>
+<tr>
+<td>fast_3d</td>
+<td>0.936</td>
+<td>0.835</td>
+<td>same points, slightly worse links</td>
+</tr>
+<tr>
+<td>two_phase (default gates)</td>
+<td>0.847</td>
+<td>0.882</td>
+<td>after bug fix (§9)</td>
+</tr>
+<tr>
+<td>two_phase, q-gates off</td>
+<td>0.877</td>
+<td>0.871</td>
+<td></td>
+</tr>
+<tr>
+<td>two_phase, q off + holistic ×1</td>
+<td>0.891</td>
+<td>0.846</td>
+<td></td>
+</tr>
+</tbody>
+</table>
+<p>Search box ±1.8 → ±1.2 mm/frame and <code>dacc</code> 0.2–0.8 change link recall by
+≤0.009 (legacy box ≈ 2× the p99 reference step). Disabling trajectory
+post-processing costs 1.8 pts of link recall (0.941 → 0.923).</p>
+<hr />
+<h2 id="6-final-results">6. Final results</h2>
+<h3 id="61-points-and-positions">6.1 Points and positions</h3>
+<table>
+<thead>
+<tr>
+<th>reference</th>
+<th>P</th>
+<th>R</th>
+<th>F1</th>
+<th>TP RMS [mm]</th>
+<th>TP median [mm]</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>R2 (re-triangulated)</td>
+<td>0.890</td>
+<td>0.971</td>
+<td><strong>0.929</strong></td>
+<td>0.031</td>
+<td>0.003</td>
+</tr>
+<tr>
+<td>R1 (as published)</td>
+<td>0.889</td>
+<td>0.905</td>
+<td>0.897</td>
+<td>0.431</td>
+<td>0.432</td>
+</tr>
+</tbody>
+</table>
+<p>The R1 RMS is the reference-frame offset of §1.1, not pipeline error.
+Per-axis TP RMS vs R2: x 10.7 µm, y 7.6 µm, z 27.8 µm (depth weakest, as
+expected from the geometry). TP error percentiles: median 3.1 µm, p90
+13.6 µm, p99 140 µm — the tail is overlap-biased centroids (§7).</p>
+<h3 id="62-historical-baseline">6.2 Historical baseline</h3>
+<p>The preserved 2018 pyptv/OpenPTV run (<code>res/ptv_is.*</code>, legacy parameters,
+plate calibration) scored against the same references: vs R2
+P = 0.794, R = 0.974, F1 = 0.875, RMS 0.035 mm; vs R1 F1 = 0.886.
+openptv2-final improves precision (+0.096) and F1 (+0.054) at equal recall
+and position quality.</p>
+<h3 id="63-trajectories">6.3 Trajectories</h3>
+<p>1118 sealed trajectories (28 963 rows). Link recall 0.941 / precision
+0.852 against NN-linked R2 trajectories (24 495 links). Visual comparison
+(dashed GT vs solid measurement, colour = speed):
+<code>benchmark/trajectories_flowtracks.png</code> (postptv/flowtracks rendering) and
+<code>benchmark/trajectories_3d.html</code> (interactive).</p>
+<p><img alt="Trajectories: GT dashed vs measurement solid" src="trajectories_flowtracks.png" /></p>
+<hr />
+<h2 id="7-error-budget">7. Error budget</h2>
+<p><img alt="Error budget" src="figures/fig3_error_budget.png" /></p>
+<p><strong>False negatives</strong> (818 of 28 114 R2 particles, 2.9 %): detected in
+3 cameras but correspondence-rejected 488 (60 %); detected in exactly
+2 cameras 166 (20 % — no 3-view point is formed); detected in ≤1 camera
+164 (20 % — merged/dim blobs). Misses are not edge-driven
+(|x| &gt; 10 mm fraction 10 % vs 12 % population).</p>
+<p><strong>False positives</strong> (3 369): ≈1000 (30 %) reconstruct reference particles
+excluded from R2 as internally inconsistent — i.e. correct points the
+reference cannot credit; ≈1900 (57 %) consistent with the chance-alignment
+ghost rate from a shuffled-camera control (<strong>13.3 points/frame</strong> with
+cam2/cam3 shifted by +37/+71 frames — all ghosts by construction, at tuned
+settings); remainder ≈15 % are real particles absent from the historical
+reference (the simulator rendered ≈280 particles/camera/frame vs ≈220 in
+GT). Track-length filtering does not improve F1 at any threshold
+(precision 0.911 → 0.932 from L≥1 to L≥30 is bought with recall
+0.940 → 0.586).</p>
+<p><strong>Position errors</strong> are dominated by the overlap tail (p99/median ≈ 45×):
+isolated-particle reconstructions agree with R2 to ~3 µm (centroid
+agreement 0.02 px); overlapping pairs bias centroids in ≥1 view.</p>
+<p><img alt="Frame reconstruction and error distribution" src="figures/fig4_frame_and_err.png" /></p>
+<hr />
+<h2 id="8-second-round-stb-style-experiments">8. Second-round (STB-style) experiments</h2>
+<p>Three one-round variants were implemented on top of round 1 and scored
+identically. <strong>None improves F1; the tuned round-1 configuration is
+therefore retained as final.</strong></p>
+<ol>
+<li><strong>Leftover-detection re-matching</strong> (remove detections used by round-1
+   correspondences, re-match): recovered <strong>0</strong> points at eps0 = 0.005.
+   Ceiling analysis: only 70 of 818 misses retain detections in all
+   3 cameras after removal (the rest were "stolen" by neighbouring
+   points); 434 have exactly 2.</li>
+<li><strong>Prediction shake</strong> (interpolate/extrapolate round-1 tracks into gap
+   frames, search leftover detections, triangulate ≥2 views): interior
+   gaps + tight gates (0.15 mm / 0.5 px) accepted 725 points of which
+   133 true (18 %); merged F1 0.922, link recall 0.949. Two-view
+   triangulations are too uncertain along the ray bisector to gate by
+   prediction alone at this detection density.</li>
+<li><strong>Image subtraction + blind re-match + shake</strong>: empirical-template
+   subtraction (blobs are not pure Gaussians: best-fit RMS 7 % of peak;
+   median aligned templates per size class), re-detection (158/frame vs
+   735 with Gaussian subtraction), blind correspondence recovered
+   209 TP / 230 FP; merged (with shake): P = 0.868, R = 0.983,
+   <strong>F1 = 0.922</strong>, link recall 0.953. Recall and link recall improve
+   ~+1 pt at a larger precision cost.</li>
+</ol>
+<p>A full STB iteration (render–subtract–shake with intensity-correlation
+verification and joint re-triangulation, iterated) remains the only
+identified route past F1 ≈ 0.93 on this case; expected ceiling from the
+FN attribution is ≈ +0.01 F1. Code: <code>benchmark/round2*.py</code>.</p>
+<hr />
+<h2 id="9-openptv2-issues-found">9. OpenPTV2 issues found</h2>
+<ol>
+<li><strong><code>two_phase</code> tracker crashes on 3-camera rigs</strong> (fixed locally for
+   benchmarking, patch saved at <code>benchmark/results/two_phase_3cam_fix.patch</code>
+   for upstreaming; the openptv2 checkout was left unmodified):
+   <code>track_store</code> inferred <code>num_cams</code> from the correspondences array width,
+   which is padded to 4 camera columns in the store even for 3-camera
+   runs → <code>seen0 has shape (232, 4), expected (232, 3)</code>. Fix: prefer
+   <code>len(cals)</code>; slice <code>seen_mask</code> to <code>num_cams</code>. With the fix,
+   <code>two_phase</code> trails <code>trackcorr</code> on this dataset (§5.3) even with its
+   point-quality gates disabled.</li>
+<li><strong>Store unit inconsistency:</strong> <code>trajectories.pos</code> is in metres while
+   <code>correspondences</code> are in mm (attrs record <code>pos_units='m'</code>,
+   <code>length_scale='mm x 0.001 -&gt; m'</code>); trajectory velocities are recorded
+   as <em>"unfilled at seal (zeros)"</em>. Cross-group joins silently corrupt
+   positions by 1000× if units are not checked (hit during this study).</li>
+<li><strong>Autocalibration merges overlapping plate dots</strong> on the frontal
+   camera (§3.3).</li>
+<li><strong>Criteria volume semantics:</strong> the legacy ±10 mm box does not clip
+   correspondences in openptv2 (§5.2) — either document or fix.</li>
+<li>Minor: residual/target arrays written by hand must be y-sorted or
+   <code>trackcorr</code>'s 2D search silently finds no links (met during §8);
+   batch correspondence can emit non-finite points for degenerate
+   residual triples (scorer hardened in <code>benchmark/common.py</code>).</li>
+</ol>
+<p>Strengths exercised: faithful <code>.par</code>→YAML conversion (the 2018 run's
+parameters reproduce its results when re-scored); YAML as single source
+of truth with full-schema validation on load; <code>openptv preview</code> stage
+caching; stage-separated batch modes (<code>detect/match/tracking</code>) that made
+29 controlled variants and the round-2 experiments affordable
+(~12–15 s per full run); the self-describing run store
+(targets/correspondences/linkage/trajectories in one artifact, here
+11 MB for 145 frames).</p>
+<hr />
+<h2 id="10-limitations">10. Limitations</h2>
+<ul>
+<li>R2 is derived from the same 2D measurements as R1; absolute accuracy
+  vs simulator truth is bounded by the plate fit (0.006 mm) and centroid
+  propagation, not by the 3 µm median agreement with R2.</li>
+<li>The reference is incomplete (≈220 of ≈280 rendered particles/camera/
+  frame; 11.9 % of rows internally inconsistent), capping measurable
+  precision for any pipeline — differences of ≲0.01 F1 between variants
+  should not be over-interpreted.</li>
+<li>Absolute accuracies are best-case: the simulator has no lens
+  distortion, sensor noise, vibration, or illumination variation.</li>
+<li><code>two_phase</code> was benchmarked with a local patch (§9.1); upstream
+  behaviour may differ once merged.</li>
+</ul>
+<h2 id="11-reproducibility">11. Reproducibility</h2>
+<pre><code class="language-bash"># final run (this report's headline numbers)
+openptv2-batch parameters_Run1.yaml 10000 10144        # -&gt; res/run.zarr
+openptv preview parameters_Run1.yaml --frames 5        # staged preview
+
+# benchmark suite (from repo root, openptv2 venv python)
+../openptv2/.venv/bin/python benchmark/calibration_eval.py
+../openptv2/.venv/bin/python benchmark/detection_sweep.py 145
+../openptv2/.venv/bin/python benchmark/run_variant.py &lt;name&gt; cal '&lt;overrides json&gt;'
+../openptv2/.venv/bin/python benchmark/analysis_final.py
+../openptv2/.venv/bin/python benchmark/round2_image.py 0.005
+../postptv/.venv/bin/python benchmark/make_trajectory_plot_flowtracks.py
+</code></pre>
+<p>Key scripts: <code>benchmark/common.py</code> (GT loading, R2 construction, matching),
+<code>calibration_eval.py</code>, <code>calibration_fresh.py</code>, <code>calibration_refit.py</code>,
+<code>detection_sweep.py</code>, <code>run_variant.py</code> (+ <code>results/variants.jsonl</code>),
+<code>analysis_final.py</code>, <code>round2.py</code>, <code>round2_predict.py</code>, <code>round2_image.py</code>,
+<code>make_figures.py</code>, <code>make_trajectory_plot.py</code>,
+<code>make_trajectory_plot_flowtracks.py</code>. Raw per-variant metrics:
+<code>benchmark/results/variants.jsonl</code>; error budget: <code>results/analysis.json</code>;
+round-2 details: <code>results/r2*.json</code>; figures: <code>benchmark/figures/</code>.</p>
+<h2 id="appendix-a-all-variants-vs-r2">Appendix A. All variants (vs R2)</h2>
+<table>
+<thead>
+<tr>
+<th>variant</th>
+<th>R2 P</th>
+<th>R2 R</th>
+<th>R2 F1</th>
+<th>R2 rms [mm]</th>
+<th>link R</th>
+<th>link P</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>v0_legacy_cal</td>
+<td>0.873</td>
+<td>0.964</td>
+<td>0.916</td>
+<td>0.033</td>
+<td>0.932</td>
+<td>0.851</td>
+</tr>
+<tr>
+<td>v1_vol</td>
+<td>0.871</td>
+<td>0.963</td>
+<td>0.915</td>
+<td>0.034</td>
+<td>0.930</td>
+<td>0.851</td>
+</tr>
+<tr>
+<td>v2_vol_eps05</td>
+<td>0.847</td>
+<td>0.962</td>
+<td>0.901</td>
+<td>0.034</td>
+<td>0.927</td>
+<td>0.847</td>
+</tr>
+<tr>
+<td>v3_vol_eps01</td>
+<td>0.822</td>
+<td>0.961</td>
+<td>0.886</td>
+<td>0.035</td>
+<td>0.924</td>
+<td>0.844</td>
+</tr>
+<tr>
+<td>v4_vol_cn002</td>
+<td>0.871</td>
+<td>0.963</td>
+<td>0.915</td>
+<td>0.034</td>
+<td>0.930</td>
+<td>0.851</td>
+</tr>
+<tr>
+<td>v5_vol_eps05_cn002</td>
+<td>0.847</td>
+<td>0.962</td>
+<td>0.901</td>
+<td>0.034</td>
+<td>0.927</td>
+<td>0.847</td>
+</tr>
+<tr>
+<td>v6_central_legacy</td>
+<td>0.865</td>
+<td>0.951</td>
+<td>0.906</td>
+<td>0.432</td>
+<td>0.912</td>
+<td>0.842</td>
+</tr>
+<tr>
+<td>v7_eps001</td>
+<td>0.884</td>
+<td>0.964</td>
+<td>0.922</td>
+<td>0.033</td>
+<td>0.932</td>
+<td>0.852</td>
+</tr>
+<tr>
+<td>v8_eps0005</td>
+<td>0.889</td>
+<td>0.961</td>
+<td>0.923</td>
+<td>0.032</td>
+<td>0.931</td>
+<td>0.849</td>
+</tr>
+<tr>
+<td>v9_gvth5</td>
+<td>0.874</td>
+<td>0.972</td>
+<td>0.920</td>
+<td>0.032</td>
+<td>0.940</td>
+<td>0.852</td>
+</tr>
+<tr>
+<td>v10_fast3d</td>
+<td>0.873</td>
+<td>0.964</td>
+<td>0.916</td>
+<td>0.033</td>
+<td>0.936</td>
+<td>0.835</td>
+</tr>
+<tr>
+<td>v11_dv12</td>
+<td>0.873</td>
+<td>0.964</td>
+<td>0.916</td>
+<td>0.033</td>
+<td>0.932</td>
+<td>0.853</td>
+</tr>
+<tr>
+<td>v12_dacc08</td>
+<td>0.872</td>
+<td>0.964</td>
+<td>0.916</td>
+<td>0.033</td>
+<td>0.934</td>
+<td>0.847</td>
+</tr>
+<tr>
+<td>v13_dacc02</td>
+<td>0.873</td>
+<td>0.964</td>
+<td>0.916</td>
+<td>0.033</td>
+<td>0.925</td>
+<td>0.854</td>
+</tr>
+<tr>
+<td>v14_gvth5_eps0005</td>
+<td>0.890</td>
+<td>0.968</td>
+<td>0.927</td>
+<td>0.031</td>
+<td>0.938</td>
+<td>0.851</td>
+</tr>
+<tr>
+<td>v15_gvth5_eps0002</td>
+<td>0.891</td>
+<td>0.957</td>
+<td>0.923</td>
+<td>0.031</td>
+<td>0.931</td>
+<td>0.840</td>
+</tr>
+<tr>
+<td>v16_gvth3_eps0005</td>
+<td>0.890</td>
+<td>0.971</td>
+<td>0.929</td>
+<td>0.031</td>
+<td>0.941</td>
+<td>0.852</td>
+</tr>
+<tr>
+<td>v17_v14_cn005</td>
+<td>0.890</td>
+<td>0.968</td>
+<td>0.927</td>
+<td>0.031</td>
+<td>0.938</td>
+<td>0.851</td>
+</tr>
+<tr>
+<td>v18_sharedpass</td>
+<td>0.889</td>
+<td>0.971</td>
+<td>0.929</td>
+<td>0.031</td>
+<td>0.942</td>
+<td>0.851</td>
+</tr>
+<tr>
+<td>v19_weighted</td>
+<td>0.890</td>
+<td>0.971</td>
+<td>0.929</td>
+<td>0.031</td>
+<td>0.941</td>
+<td>0.852</td>
+</tr>
+<tr>
+<td>v20_nopostproc</td>
+<td>0.890</td>
+<td>0.971</td>
+<td>0.929</td>
+<td>0.031</td>
+<td>0.923</td>
+<td>0.856</td>
+</tr>
+<tr>
+<td>v21_twophase</td>
+<td>0.898</td>
+<td>0.952</td>
+<td>0.924</td>
+<td>0.030</td>
+<td>0.847</td>
+<td>0.882</td>
+</tr>
+<tr>
+<td>v22_twophase_holistic</td>
+<td>0.888</td>
+<td>0.954</td>
+<td>0.920</td>
+<td>0.034</td>
+<td>0.862</td>
+<td>0.862</td>
+</tr>
+<tr>
+<td>v23_twophase_noq</td>
+<td>0.898</td>
+<td>0.952</td>
+<td>0.924</td>
+<td>0.030</td>
+<td>0.877</td>
+<td>0.871</td>
+</tr>
+<tr>
+<td>v24_twophase_noq_hol</td>
+<td>0.883</td>
+<td>0.954</td>
+<td>0.917</td>
+<td>0.033</td>
+<td>0.891</td>
+<td>0.846</td>
+</tr>
+<tr>
+<td>r2_eps0p005_merged</td>
+<td>0.890</td>
+<td>0.971</td>
+<td>0.929</td>
+<td>0.031</td>
+<td>0.941</td>
+<td>0.852</td>
+</tr>
+<tr>
+<td>r2_predict_merged</td>
+<td>0.848</td>
+<td>0.979</td>
+<td>0.908</td>
+<td>0.032</td>
+<td>0.953</td>
+<td>0.810</td>
+</tr>
+<tr>
+<td>r2_predict_interior</td>
+<td>0.874</td>
+<td>0.976</td>
+<td>0.922</td>
+<td>0.031</td>
+<td>0.949</td>
+<td>0.829</td>
+</tr>
+<tr>
+<td>r2img_eps0p005_merged</td>
+<td>0.868</td>
+<td>0.983</td>
+<td>0.922</td>
+<td>0.032</td>
+<td>0.953</td>
+<td>0.826</td>
+</tr>
+</tbody>
+</table>
+<h2 id="appendix-b-file-inventory-openptv2-relevant">Appendix B. File inventory (openptv2-relevant)</h2>
+<table>
+<thead>
+<tr>
+<th>path</th>
+<th>role</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>parameters_Run1.yaml</code></td>
+<td>final tuned configuration (source of truth)</td>
+</tr>
+<tr>
+<td><code>parameters.yaml</code></td>
+<td>faithful legacy conversion of <code>parameters/</code></td>
+</tr>
+<tr>
+<td><code>parameters/</code>, <code>parametersRun1/</code></td>
+<td>legacy <code>.par</code> sets (+ <code>man_ori.dat</code>, <code>multi_planes.par</code> added)</td>
+</tr>
+<tr>
+<td><code>cal/</code></td>
+<td>plate images + adopted <code>.ori</code>/<code>.addpar</code>; <code>target_file.txt</code> (27-pt cube)</td>
+</tr>
+<tr>
+<td><code>cal_with_central_points/</code></td>
+<td>alternate calibration (the GT's frame); not used by final config</td>
+</tr>
+<tr>
+<td><code>img/cam{1,2,3}.10000–10144</code></td>
+<td>sequence images; <code>img352/*.raw</code> originals</td>
+</tr>
+<tr>
+<td><code>res/run.zarr</code></td>
+<td>final run output (targets, correspondences, trajectories)</td>
+</tr>
+<tr>
+<td><code>res/ptv_is.*</code>, <code>ptc/</code></td>
+<td>historical results / reference reconstruction</td>
+</tr>
+<tr>
+<td><code>benchmark/</code></td>
+<td>this study's scripts, results, figures, manuscript draft</td>
+</tr>
+</tbody>
+</table>
+</body></html>
