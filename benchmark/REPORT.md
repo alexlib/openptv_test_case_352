@@ -349,6 +349,14 @@ FN attribution is ≈ +0.01 F1. Code: `benchmark/round2*.py`.
    `trackcorr`'s 2D search silently finds no links (met during §8);
    batch correspondence can emit non-finite points for degenerate
    residual triples (scorer hardened in `benchmark/common.py`).
+6. **Dataset defect found via the GUI:** the legacy manual-orientation
+   seed IDs `man_ori.nr = [10, 24, 26, 7]` did not match the recorded
+   seed clicks (which are plate IDs [1, 3, 25, 27] in all cameras,
+   verified by projection with the plate calibration). GUI manual
+   calibration therefore fitted scrambled correspondences and produced
+   cameras with zero correspondences. Fixed to `[1, 3, 25, 27]` in both
+   YAMLs and `.par` sets; click-seeded refit then reproduces the
+   committed calibration (RMS 0.028/0.131/0.027 px).
 
 Strengths exercised: faithful `.par`→YAML conversion (the 2018 run's
 parameters reproduce its results when re-scored); YAML as single source
